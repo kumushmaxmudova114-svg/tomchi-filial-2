@@ -85,6 +85,7 @@ const BRANCH_NAME = "Metromall supermarketi yonida";
 const DEFAULT_NEEDS = ["O'tin", "Go'sht", "Un", "Gaz", "Pomidor", "Piyoz", "Limon"];
 
 const appEl = document.getElementById('app');
+const esc = (s) => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const fmt = (n) => Math.round(n).toLocaleString('ru-RU');
 
 function defaultBranchDoc(name) {
@@ -115,6 +116,9 @@ let needsExtraDraft = null;
 let submitError = "";
 let stockSaved = false;
 let reportInterval = null;
+let reportNote = "";
+let reportStatus = "";
+let reportSending = false;
 
 function stopReportTimer() { if (reportInterval) { clearInterval(reportInterval); reportInterval = null; } }
 function startReportTimer() {
@@ -148,6 +152,8 @@ function subscribe() {
   onSnapshot(ref, (snap) => {
     if (!snap.exists()) return;
     branch = { id: BRANCH_ID, ...snap.data() };
+    branch.drinks = (branch.drinks || []).filter(d => d.id !== 'water');
+    if (branch.waterPrice > 0) branch.drinks.push({ id: 'water', name: 'Suv', price: branch.waterPrice });
     render();
   }, (err) => { appEl.innerHTML = `<div class="center">Ulanishda xatolik: ${err.message}</div>`; });
 }
@@ -158,11 +164,13 @@ function render() {
     { id: 'dashboard', label: 'Panel' },
     { id: 'order', label: 'Buyurtma' },
     { id: 'needs', label: 'Ehtiyoj' },
+    { id: 'report', label: 'Hisobot' },
   ];
   let content = '';
   if (activeTab === 'dashboard') content = dashboardHtml();
   else if (activeTab === 'order') content = orderFormHtml();
-  else content = needsHtml();
+  else if (activeTab === 'needs') content = needsHtml();
+  else content = reportHtml();
 
   appEl.innerHTML = `
     <div class="header"><div class="htitle">Tomchi Somsa</div><div class="hsub">${branch.name}</div></div>
@@ -192,6 +200,12 @@ function dashboardHtml() {
         </div>
       </div>`).join('')}
       ${stockSaved ? `<div class="savedok">Saqlandi ✓</div>` : ''}
+      <div class="row"><div class="name">Suv narxi (so'm)</div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <input type="number" min="0" inputmode="numeric" class="stockinput" style="width:80px" id="waterPrice" value="${branch.waterPrice || ''}" />
+          <button class="qtybtn" style="width:auto;padding:0 10px;font-size:11px" onclick="actions.saveWaterPrice()">Saqlash</button>
+        </div>
+      </div>
       ${todays.length ? `<div class="sectionlabel">So'nggi buyurtmalar</div>${todays.slice(-5).reverse().map(o => `<div class="orderitem"><span>${o.summary}</span><b>${fmt(o.total)} so'm</b></div>`).join('')}` : '<div class="sectionlabel" style="margin-bottom:0">Bugun hali buyurtma yo\'q</div>'}
     </div>
   `;
@@ -233,7 +247,7 @@ function needsHtml() {
       <div class="sectionlabel" style="margin-top:0">Kerakli narsalar</div>
       ${DEFAULT_NEEDS.map(item => {
         const checked = !!(branch.needsChecked || {})[item];
-        return `<label class="needrow"><input type="checkbox" ${checked ? 'checked' : ''} onchange="actions.toggleNeed('${item}')" /><span class="${checked ? 'done' : ''}">${item}</span></label>`;
+        return `<label class="needrow"><input type="checkbox" ${checked ? 'checked' : ''} onchange="actions.toggleNeed(DEFAULT_NEEDS[${DEFAULT_NEEDS.indexOf(item)}])" /><span class="${checked ? 'done' : ''}">${item}</span></label>`;
       }).join('')}
       <div class="sectionlabel">Qo'shimcha kerakli narsa</div>
       <textarea rows="3" placeholder="Masalan: yangi qopqoq, salfetka" oninput="actions.extraChange(this.value)">${extraVal}</textarea>
@@ -241,8 +255,57 @@ function needsHtml() {
   `;
 }
 
+function todayStats() {
+  const today = new Date().toDateString();
+  const todays = (branch.orders || []).filter(o => new Date(o.time).toDateString() === today);
+  const sold = {};
+  branch.drinks.forEach(d => { sold[d.name] = { name: d.name, qty: 0, sum: 0 }; });
+  todays.forEach(o => (o.drinks || []).forEach(d => {
+    const x = sold[d.name] || (sold[d.name] = { name: d.name, qty: 0, sum: 0 });
+    x.qty += d.qty; x.sum += d.sum;
+  }));
+  return { count: todays.length, revenue: todays.reduce((s, o) => s + o.total, 0), drinks: Object.values(sold) };
+}
+
+function reportHtml() {
+  const { count, revenue, drinks } = todayStats();
+  const today = new Date().toDateString();
+  const sent = (branch.reports || []).filter(r => new Date(r.time).toDateString() === today);
+  return `
+    <div class="statrow">
+      <div class="stat"><div class="l">Buyurtmalar (bugun)</div><div class="v">${count}</div></div>
+      <div class="stat"><div class="l">Tushum (bugun)</div><div class="v">${fmt(revenue)} so'm</div></div>
+    </div>
+    <div class="card">
+      <div class="sectionlabel" style="margin-top:0">Qolgan somsa</div>
+      ${branch.menu.map(m => `<div class="row"><div class="name">${m.name}</div><b>${m.stock}</b></div>`).join('')}
+      <div class="sectionlabel">Bugun sotilgan ichimlik</div>
+      ${drinks.map(d => `<div class="row"><div class="name">${d.name}</div><b>${d.qty} ta — ${fmt(d.sum)} so'm</b></div>`).join('')}
+      <div class="sectionlabel">Izoh (ixtiyoriy)</div>
+      <textarea rows="3" placeholder="Masalan: kassada hammasi joyida" oninput="actions.reportNoteChange(this.value)">${esc(reportNote)}</textarea>
+      ${reportStatus ? `<div class="savedok">${reportStatus}</div>` : ''}
+      <button class="submitbtn" onclick="actions.sendReport()" ${reportSending ? 'disabled' : ''}>${reportSending ? 'Yuborilmoqda...' : 'Hisobot yuborish'}</button>
+      ${sent.length ? `<div class="sectionlabel">Bugun yuborilgan: ${sent.length} ta (oxirgisi ${new Date(sent[sent.length - 1].time).toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' })})</div>` : ''}
+    </div>
+  `;
+}
+
+window.DEFAULT_NEEDS = DEFAULT_NEEDS;
 const actions = {
-  setTab(t) { activeTab = t; submitError = ''; stockSaved = false; if (t !== 'needs') needsExtraDraft = null; render(); },
+  reportNoteChange(v) { reportNote = v; },
+  async sendReport() {
+    if (!branch || reportSending) return;
+    const now = Date.now();
+    const { count, revenue, drinks } = todayStats();
+    const report = { id: now.toString(), time: now, count, revenue, drinks, stock: branch.menu.map(m => ({ name: m.name, stock: m.stock })), note: reportNote.trim() };
+    reportSending = true; reportStatus = ''; render();
+    try {
+      await updateDoc(doc(db, 'branches', BRANCH_ID), { reports: [...(branch.reports || []), report].slice(-30), lastReport: now });
+      reportNote = ''; reportStatus = 'Hisobot yuborildi ✓';
+    } catch (e) { reportStatus = "Yuborilmadi, qayta urinib ko'ring"; }
+    reportSending = false; render();
+  },
+  setTab(t) { activeTab = t; submitError = ''; stockSaved = false; reportStatus = ''; if (t !== 'needs') needsExtraDraft = null; render(); },
   async saveStock(id) {
     const input = document.getElementById('stock-' + id);
     if (!input || !branch) return;
@@ -251,6 +314,16 @@ const actions = {
     try {
       await updateDoc(doc(db, 'branches', BRANCH_ID), { menu: newMenu });
       stockSaved = true;
+      setTimeout(() => { stockSaved = false; if (activeTab === 'dashboard') render(); }, 2000);
+    } catch (e) {}
+  },
+  async saveWaterPrice() {
+    const input = document.getElementById('waterPrice');
+    if (!input || !branch) return;
+    const val = Math.max(0, parseInt(input.value, 10) || 0);
+    try {
+      await updateDoc(doc(db, 'branches', BRANCH_ID), { waterPrice: val });
+      stockSaved = true; render();
       setTimeout(() => { stockSaved = false; if (activeTab === 'dashboard') render(); }, 2000);
     } catch (e) {}
   },
@@ -270,8 +343,9 @@ const actions = {
     const parts = [...items.map(m => `${m.name} x${orderDraft.qty[m.id]}`), ...(sousQty > 0 ? [`Sous x${sousQty}`] : []), ...drinkItems.map(d => `${d.name} x${orderDraft.drinkQty[d.id]}`)];
     const summary = parts.join(', ') + (orderDraft.note ? ` (${orderDraft.note})` : '');
     const newMenu = branch.menu.map(m => { const f = items.find(x => x.id === m.id); return f ? { ...m, stock: Math.max(0, m.stock - orderDraft.qty[m.id]) } : m; });
-    const newOrder = { id: Date.now().toString(), time: Date.now(), total, summary };
-    const newOrders = [...(branch.orders || []), newOrder].slice(-50);
+    const drinks = drinkItems.map(d => ({ name: d.name, qty: orderDraft.drinkQty[d.id], sum: d.price * orderDraft.drinkQty[d.id] }));
+    const newOrder = { id: Date.now().toString(), time: Date.now(), total, summary, drinks };
+    const newOrders = [...(branch.orders || []), newOrder].slice(-500);
     try { await updateDoc(doc(db, 'branches', BRANCH_ID), { menu: newMenu, orders: newOrders }); }
     catch (e) { submitError = "Saqlashda xatolik yuz berdi, qayta urinib ko'ring"; render(); return; }
     orderDraft = { qty: {}, sousQty: 0, drinkQty: {}, note: '' };
@@ -280,7 +354,7 @@ const actions = {
   async toggleNeed(item) {
     if (!branch) return;
     const newVal = !(branch.needsChecked || {})[item];
-    try { await updateDoc(doc(db, 'branches', BRANCH_ID), { needsChecked: { [item]: newVal } }); } catch (e) {}
+    try { await updateDoc(doc(db, 'branches', BRANCH_ID), { [`needsChecked.${item}`]: newVal }); } catch (e) {}
   },
   extraChange(v) {
     needsExtraDraft = v;
